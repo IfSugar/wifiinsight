@@ -97,6 +97,8 @@ The page then loads Chart.js from the jsDelivr CDN.
 
 The installer checks the requirements first and stops without changing anything if one fails. Then it copies the addon to `/jffs/addons/wifiinsight/`, creates the history folder on the drive, downloads Chart.js (checked against its SHA-256), hooks into `services-start` and `service-event`, mounts the page and takes a first sample and scan.
 
+**Which drive:** the history goes on Entware's drive if Entware is installed, otherwise on the USB drive; with more than one, the installer asks which. The router's own flash is never used, including the flash partition some models mount under `/tmp/mnt` next to USB drives (`defaults` on an RT-BE92U). The folder is `DATA_DIR` in the config.
+
 Open **Wireless → WiFi Insight**. If the tab doesn't show, reload with **Ctrl+F5** (Windows) or **Cmd+Shift+R** (Mac); the installer also prints a direct link.
 
 **Updating:** `/jffs/addons/wifiinsight/wifiinsight.sh update` installs the latest release, keeping settings, history and the page slot. An install from before 2.0.0 moves its history from `/opt/var/lib/wifiinsight` to `wifiinsight/` on the same drive: a rename, nothing is copied, and a link is left at the old path. `update dev` installs the newest unreleased code on `main` (or `update dev <branch>`), for testing a fix.

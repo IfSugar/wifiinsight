@@ -2,6 +2,10 @@
 
 What changed in each release of WiFi Insight. The release workflow copies a version's section into its GitHub release notes, so write for people running the addon.
 
+## Unreleased
+
+- **The check finds the USB drive next to the router's own flash.** Some routers mount a partition of their own flash under `/tmp/mnt`, where USB drives go (`defaults` on an RT-BE92U, on 3006.102). Without Entware, WiFi Insight took it for the first USB drive, so the check failed (*History folder /tmp/mnt/defaults/wifiinsight is on the router's flash*) even with a USB drive plugged in, and install asked which of the two to use. Flash no longer counts as a drive: the check finds the USB drive by itself. Thanks to Blkpanthr for the report.
+
 ## 2.4.0
 
 The router no longer logs you out while the page is open, the time axis is labelled at round local times, and a few rows a failing USB drive damaged no longer empty the 30-day charts.

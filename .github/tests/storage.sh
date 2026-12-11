@@ -88,6 +88,11 @@ router entware "fw opt"; drive USB1 ext4; drive USB2 ext4; entware_on USB2
 has "Entware: the drive it's on" "History storage: $R/tmp/mnt/USB2/wifiinsight (ext4" "$(run check)"
 router nodrive fw; mkdir -p "$R/tmp/mnt/USB"   # a mount point without its drive is RAM
 has "no drive: the check says so" "[FAIL] No USB drive is mounted" "$(run check)"
+# the router's own flash, mounted beside the USB drive (an RT-BE92U's /tmp/mnt/defaults, mounted first), is no drive
+router flashmount fw; drive defaults ubifs; drive STICK ext4
+has "flash under /tmp/mnt: the USB drive, not the flash" "History storage: $R/tmp/mnt/STICK/wifiinsight (ext4" "$(run check)"
+router flashonly fw; drive defaults ubifs
+has "flash under /tmp/mnt and no USB drive: the check says so" "[FAIL] No USB drive is mounted" "$(run check)"
 
 # 3: an install from before: history in Entware's /opt/var/lib/wifiinsight, read with Entware's sqlite3
 router old "fw opt"; drive USB ext4; entware_on USB

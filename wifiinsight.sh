@@ -1744,10 +1744,12 @@ mount_of() {   # path -> the mount point holding it (longest match)
 drive_of() {   # path -> the USB drive (its mount point under /tmp/mnt) it's on, or nothing
 	_m=$(mount_of "$1")
 	case "$_m" in "$ROOT/tmp/mnt/"?*) ;; *) return 0 ;; esac
-	case "$(fstype_of "$1")" in ''|tmpfs|ramfs|rootfs|devtmpfs|squashfs) ;; *) echo "$_m" ;; esac
+	case "$(fstype_of "$1")" in ''|tmpfs|ramfs|rootfs|devtmpfs|squashfs|jffs2|ubifs|yaffs2) ;; *) echo "$_m" ;; esac
 }
-usb_drives() {   # the USB drives Merlin has mounted, writable, one mount point per line
-	awk -v m="$ROOT/tmp/mnt/" 'index($2, m) == 1 && substr($2, length(m) + 1) !~ /\// && $3 !~ /^(tmpfs|ramfs|rootfs|devtmpfs|squashfs|proc|sysfs)$/ { print $2 }' \
+# The USB drives Merlin has mounted, writable, one mount point per line. Not RAM, and not the router's own
+# flash: an RT-BE92U (3006.102) mounts a flash partition as /tmp/mnt/defaults, before any USB drive.
+usb_drives() {
+	awk -v m="$ROOT/tmp/mnt/" 'index($2, m) == 1 && substr($2, length(m) + 1) !~ /\// && $3 !~ /^(tmpfs|ramfs|rootfs|devtmpfs|squashfs|proc|sysfs|jffs2|ubifs|yaffs2)$/ { print $2 }' \
 		"${WI_MOUNTS:-/proc/mounts}" 2>/dev/null | while IFS= read -r _d; do [ -d "$_d" ] && [ -w "$_d" ] && echo "$_d"; done
 }
 data_dir_default() {   # a new install's history folder: on Entware's drive if there is one, else the first drive
