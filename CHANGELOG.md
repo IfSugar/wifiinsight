@@ -4,9 +4,13 @@ What changed in each release of WiFi Insight. The release workflow copies a vers
 
 ## 2.4.1
 
-The check and the installer no longer take a router's own flash for the USB drive.
+A security fix for USB drives others can write to, safer clean-up of rows a failing drive damaged, and the check no longer takes a router's own flash for the USB drive.
 
 - **The check finds the USB drive next to the router's own flash.** Some routers mount a partition of their own flash under `/tmp/mnt`, where USB drives go (`defaults` on an RT-BE92U, on 3006.102). Without Entware, WiFi Insight took it for the first USB drive, so the check failed (*History folder /tmp/mnt/defaults/wifiinsight is on the router's flash*) even with a USB drive plugged in, and install asked which of the two to use. Flash no longer counts as a drive: the check finds the USB drive by itself. Thanks to Blkpanthr for the report.
+- **Security: files planted next to the database can't delete or overwrite others.** Someone who can write to WiFi Insight's folder on the USB drive (a writable network share, say) could leave a crafted sqlite journal there, and sqlite, running as root, would then delete a file of their choice on the router. With the older firmware sqlite3 (Merlin 386.1 to 3004.388.5), links left in place of sqlite's own files could overwrite others too. Both are now removed before the database is opened, and the system log says so. The journal a power cut leaves is still used, as before. All earlier versions are affected; it can't be done over Wi-Fi or from the internet.
+- **A wrong clock can't cost you the history.** Since 2.4.0 the nightly prune removes rows dated more than a day ahead. If the router's clock was more than a day behind though it said it was synced, that was the whole history. When there are more than 50 such rows, they're now kept, and the system log and `status` say the clock looks wrong.
+- **Rows a failing drive damaged are found and removed cleanly.** A bit flipped on the drive leaves the row and the database's index of it disagreeing. `status` then missed the row, and prune either failed and marked the database damaged, or (Merlin 386.1 to 3004.388.5) emptied 7D and 30D until a `repair`. Rows are now counted in the table itself, and the indexes rebuilt before any is removed.
+- **A row dated ahead doesn't show as the current reading.** A flipped bit in a row's time could put it in the tiles and as the last scan until the next prune. Rows more than 10 minutes ahead are now left out of the page and `status`.
 
 ## 2.4.0
 

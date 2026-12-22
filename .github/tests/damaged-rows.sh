@@ -90,4 +90,86 @@ grep -q "^prune: removed $damaged damaged rows (a radio or a time that can't be 
 	&& ok "prune: says so in the syslog" || { bad "prune: syslog"; sed 's/^/      | /' "$t/log"; }
 case "$(run status 2>&1 || true)" in *"Damaged rows"*) bad "status: still counts damaged rows after prune" ;; *) ok "status: nothing to count after prune" ;; esac
 
+# ---- a real flipped bit: in the file, not through SQL, so the row and its index entries no longer agree ----
+sizes() {   # hours of 2g/5g in the 30-day data
+	python3 -c 'import json, sys; a = json.load(open(sys.argv[1]))["agg"]; print(len(a.get("2g", [])), len(a.get("5g", [])))' "$R/www/user/wifiinsight/month.htm" 2>/dev/null || echo none
+}
+start() {   # good history again: 20 days of hourly samples on both radios, in a folder of its own
+	D=$t/data-$1; mkdir -p "$D"; : > "$t/log"
+	printf 'SQLITE="%s"\nDATA_DIR="%s"\n' "$sqlite" "$D" > "$R/jffs/addons/wifiinsight/config"
+	awk '/^SCHEMA=\047/ { f = 1; sub(/^SCHEMA=\047/, "") } f { e = ($0 ~ /\047$/); if (e) sub(/\047$/, ""); print; if (e) exit }' "$script" | "$sqlite" "$D/wifiinsight.db"
+	q "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 479)
+	   INSERT INTO samples(ts, band, obss, nocat, idle) SELECT $now - 60 - i * 3600, b, 12, 3, 74 FROM n, (SELECT '2g' AS b UNION ALL SELECT '5g');"
+}
+flip() {   # radio|time: flip one bit of a row on a page in the middle of the samples table, in the file itself
+	python3 - "$D/wifiinsight.db" "$1" <<'PY'
+import sqlite3, struct, sys
+p, what = sys.argv[1:]
+c = sqlite3.connect(p); root = c.execute("SELECT rootpage FROM sqlite_master WHERE name = 'samples'").fetchone()[0]
+ps = c.execute('PRAGMA page_size').fetchone()[0]; ts = [r[0] for r in c.execute('SELECT ts FROM samples')]; c.close()
+b = bytearray(open(p, 'rb').read())
+u16 = lambda o: struct.unpack('>H', b[o:o + 2])[0]; u32 = lambda o: struct.unpack('>I', b[o:o + 4])[0]
+def leaves(n):
+    o = (n - 1) * ps
+    if b[o] == 13: return [n]
+    return [x for i in range(u16(o + 3)) for x in leaves(u32(o + u16(o + 12 + 2 * i)))] + leaves(u32(o + 8))
+l = leaves(root); o = (l[len(l) // 2] - 1) * ps; page = bytes(b[o:o + ps])
+if what == 'radio': i, mask = page.index(b'5g'), 1   # 5g -> 4g
+else:   # the lowest clear bit of the time's top byte: months to years ahead
+    i = min(x for x in (page.find(struct.pack('>I', t)) for t in ts) if x > 0)
+    mask = next(m for m in (4, 8, 16) if not page[i] & m)
+b[o + i] ^= mask; open(p, 'wb').write(b)
+PY
+}
+start radio; flip radio
+case "$(run status 2>&1)" in *"Damaged rows: 1 "*) ok "flipped radio: status counts it" ;; *) bad "flipped radio: status misses it" ;; esac
+run prune > "$t/out" 2>&1 || true
+expect "flipped radio: prune removes it, and the database is sound" "959 ok" "$(q 'SELECT count(*) FROM samples NOT INDEXED') $(q 'PRAGMA integrity_check' | head -1)"
+expect "flipped radio: the 30-day data has everything else" "480 479" "$(sizes)"
+expect "flipped radio: no errors, and not marked damaged" "" "$(cat "$t/out"; ls "$D" | grep -x damaged || true)"
+start time; flip time
+case "$(run status 2>&1)" in *"Damaged rows: 1 "*) ok "flipped time: status counts it" ;; *) bad "flipped time: status misses it" ;; esac
+run prune > /dev/null 2>&1 || true
+expect "flipped time: prune removes it, and the database is sound" "959 ok" "$(q 'SELECT count(*) FROM samples NOT INDEXED') $(q 'PRAGMA integrity_check' | head -1)"
+
+# ---- rows ahead of now are left out of everything the page reads ----
+start ahead
+q "INSERT INTO scans SELECT $now - 120, b, 36, 20.5, 3, -60, 0 FROM (SELECT '2g' AS b UNION ALL SELECT '5g');
+   INSERT INTO aps(ts, band, bssid, ssid, rssi, ctl) VALUES ($now - 120, '5g', '02:00:00:00:00:01', 'One', -60, 36), ($now - 120, '5g', '02:00:00:00:00:02', 'Two', -70, 36);"
+for ahead in 31536000 43200; do   # a year, and half a day (which prune leaves alone)
+	q "INSERT INTO samples(ts, band, obss, nocat, idle) VALUES ($now + $ahead, '5g', 95, 2, 3);
+	   INSERT INTO scans VALUES ($now + $ahead, '5g', 36, 99, 3, -60, 0);
+	   INSERT INTO aps(ts, band, bssid, ssid, rssi, ctl) VALUES ($now + $ahead, '5g', '02:00:00:00:00:01', 'One', -60, 36);
+	   INSERT INTO events(ts, band, tag) VALUES ($now + $ahead, '5g', 'radar');"
+done
+run export > /dev/null 2>&1 || true
+python3 - "$R/www/user/wifiinsight" <<'PY' && ok "rows ahead: not in any page file, and no network lost" || bad "rows ahead reach the page"
+import json, sys
+f = {n: json.load(open('%s/%s.htm' % (sys.argv[1], n))) for n in ('live', 'week', 'month', 'scans')}
+now = f['live']['generated'] + 600; p = []
+for n, part in (('live', 'samples'), ('week', 'agg'), ('month', 'agg'), ('month', 'scans'), ('scans', 'scans')):
+    if any(r[0] > now for rows in f[n][part].values() for r in rows): p.append('%s %s' % (n, part))
+if any(e[0] > now for e in f['live']['events']): p.append('events')
+if any(v > now for v in f['scans']['last_scan'].values()): p.append('last scan')
+if sorted(a['ssid'] for a in f['scans']['aps'].get('5g', [])) != ['One', 'Two']: p.append('networks')
+print('\n'.join('      ' + x for x in p)); sys.exit(1 if p else 0)
+PY
+case "$(run status 2>&1)" in *radar*|*"last -"*|*"scan: -"*) bad "rows ahead: status shows them" ;; *) ok "rows ahead: status leaves them out" ;; esac
+
+# ---- a wrong clock: a year behind, though the router says it's synced. All the history looks ahead ----
+start clock; mv "$t/bin/date" "$t/date-applet"
+cat > "$t/bin/date" <<EOF
+#!/bin/sh
+[ "\$*" = "+%s" ] && { echo $((now - 31536000)); exit; }
+exec "$bb" date "\$@"
+EOF
+chmod +x "$t/bin/date"
+case "$(run status 2>&1)" in *"Rows dated ahead: 960, "*) ok "clock behind: status asks about the clock" ;; *) bad "clock behind: status says nothing" ;; esac
+run prune > /dev/null 2>&1 || true
+expect "clock behind: prune keeps the whole history" "960" "$(q 'SELECT count(*) FROM samples')"
+grep -q "^prune: 960 rows are dated more than a day ahead.*clock looks wrong" "$t/log" && ok "clock behind: the syslog says so" || { bad "clock behind: syslog"; sed 's/^/      | /' "$t/log"; }
+mv -f "$t/date-applet" "$t/bin/date"
+run export > /dev/null 2>&1 || true
+expect "clock right again: the history is back on the page" "480 480" "$(sizes)"
+
 [ $fail -eq 0 ] && echo "Damaged rows: all checks passed." || { echo "::error::Damaged rows: some checks failed."; exit 1; }

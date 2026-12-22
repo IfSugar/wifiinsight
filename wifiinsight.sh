@@ -109,6 +109,33 @@ chart_ok() {   # the downloaded Chart.js is byte-identical to the published npm 
 # status counts them, and prune removes them. One per table alias the queries use.
 BAND_OK="typeof(band) = 'text' AND (band GLOB '[256]g' OR band GLOB '[256]g[2-4]')"
 BAND_OK_S="typeof(s.band) = 'text' AND (s.band GLOB '[256]g' OR s.band GLOB '[256]g[2-4]')"
+# The rows to show at time $1: those, less any dated over 10 minutes ahead. A flipped bit in a time can put a
+# row years ahead, and the page would show it as the current reading and the last scan.
+rows_ok() { ROW_OK="$BAND_OK AND ts<=$(($1 + 600))"; ROW_OK_S="$BAND_OK_S AND s.ts<=$(($1 + 600))"; EV_OK="(band = 'all' OR $BAND_OK) AND ts<=$(($1 + 600))"; }
+
+# Before every sqlite3 run on the database (or on the file $1): the files sqlite keeps next to it. The drive may
+# be writable by others, and sqlite trusts them: a journal can name a second file (a "super-journal", for
+# changes to several databases at once), which sqlite deletes once it has rolled the journal back, as root,
+# wherever it is; and sqlite3 3.25.3 writes through links. WiFi Insight never makes either, so they're removed.
+# A plain journal, left by a power cut, stays: sqlite needs it. The pattern matches nothing between runs, so
+# this normally starts no command. Fails if one can't be removed: the database isn't opened then.
+side_files() {
+	for _sf in "${1:-$DB}"-journal* "${1:-$DB}"-wal* "${1:-$DB}"-shm*; do
+		case "$_sf" in *-journal|*-wal|*-shm) ;; *) continue ;; esac
+		_sw=""
+		if [ -L "$_sf" ]; then _sw="a link"
+		# asked for by kind, never "not a file": another run's journal can come and go between two tests
+		elif [ -d "$_sf" ] || [ -p "$_sf" ] || [ -S "$_sf" ] || [ -c "$_sf" ] || [ -b "$_sf" ]; then _sw="not a file"
+		else case "$_sf" in *-journal)   # a journal that names a second file ends with sqlite's journal signature
+			[ "$(tail -c 8 "$_sf" 2>/dev/null | hexdump -v -e '1/1 "%02x"')" = d9d505f920a163d7 ] && _sw="a journal that would delete another file" ;;
+		esac; fi
+		[ -n "$_sw" ] || continue
+		rm -f "$_sf" 2>/dev/null
+		if [ -L "$_sf" ] || [ -e "$_sf" ]; then log "$_sf is $_sw, which WiFi Insight didn't create, and it can't be removed: the database isn't used"; return 1; fi
+		log "removed $_sf: $_sw, which WiFi Insight didn't create. Someone else can write to its folder on the USB drive"
+	done
+	return 0
+}
 
 # sqlite's errors still go to stderr. "malformed" or "not a database" also marks the database as damaged
 # (a power cut while the USB drive was writing, say), which status and the page report until 'repair'.
@@ -116,6 +143,7 @@ BAND_OK_S="typeof(s.band) = 'text' AND (s.band GLOB '[256]g' OR s.band GLOB '[25
 # everything after it if it fails.
 sql() {
 	sql_guard
+	side_files || return 1
 	if [ $# -gt 0 ]; then
 		{ _sqe=$("$SQLITE" -batch -noheader -bail -cmd ".timeout 8000" "$DB" "$SQL_GUARD $1" 2>&1 1>&3 3>&-); _sqr=$?; } 3>&1
 	else
@@ -127,11 +155,12 @@ sql() {
 			*"not created by WiFi Insight"*)
 				[ -f "$TMPD/foreign" ] || { mkdir -p "$TMPD"; : > "$TMPD/foreign"; log "$DB holds something WiFi Insight didn't create ($(printf '%s' "$_sqe" | sed -n "s/.*WiFi Insight: \([^']*\).*/\1/p" | head -1)), so it isn't used. Move it away, then run '$SCRIPT startup' to start a new one."; } 2>/dev/null ;;
 			*malformed*|*"not a database"*)
-				{ [ -f "$DATA_DIR/damaged" ] && [ ! -L "$DATA_DIR/damaged" ]; } || { put_file "$DATA_DIR/damaged" "$(now)"; log "the database is damaged ($(printf '%s' "$_sqe" | head -1 | cut -c1-80)): run '$SCRIPT repair'"; } 2>/dev/null ;;
+				mark_damaged "$(printf '%s' "$_sqe" | head -1 | cut -c1-80)" ;;
 		esac
 	fi
 	return $_sqr
 }
+mark_damaged() { { [ -f "$DATA_DIR/damaged" ] && [ ! -L "$DATA_DIR/damaged" ]; } || { put_file "$DATA_DIR/damaged" "$(now)"; log "the database is damaged ($1): run '$SCRIPT repair'"; } 2>/dev/null; }
 # A small file in DATA_DIR, on a drive others may write to: never written through a link left there.
 put_file() { rm -f "$1" 2>/dev/null; printf '%s\n' "$2" > "$1"; }
 
@@ -999,7 +1028,7 @@ trickle() {
 		fi
 		if [ -z "$mvt" ]; then [ -f "$due" ] || continue; echo 0 > "$nxt"; rm -f "$sw" "$rf" "$skf"; sts=""; echo "$t" > "$mvf"; fi
 		# your own traffic in the latest sample (transmit + receive from your clients), if it's recent
-		own=$(sql "SELECT coalesce(tx, 0) + coalesce(inbss, 0) FROM samples WHERE band='$band' AND ts >= $((t - 180)) ORDER BY ts DESC LIMIT 1;")
+		own=$(sql "SELECT coalesce(tx, 0) + coalesce(inbss, 0) FROM samples WHERE band='$band' AND ts >= $((t - 180)) AND ts <= $((t + 600)) ORDER BY ts DESC LIMIT 1;")
 		if [ "$(awk -v o="${own:-0}" 'BEGIN { print (o > 10) }')" = 1 ] && [ $((t - last)) -lt $((SCAN_INTERVAL * 60)) ]; then continue; fi
 		j=0; pk=0   # pk: the previous channel this run was taken
 		while [ $j -lt $k ]; do
@@ -1292,7 +1321,7 @@ radios_json() {
 
 export_live() {
 	wd=$(web_dir); mkdir -p "$wd"
-	t=$(now); since=$((t - 86400)); evsince=$((t - 30 * 86400))
+	t=$(now); since=$((t - 86400)); evsince=$((t - 30 * 86400)); rows_ok "$t"
 	mkdir -p "$TMPD"; ownj=""
 	while IFS= read -r o; do ownj="$ownj${ownj:+,}\"$(js "$o")\""; done < "$(own_ssids_file)"
 	dbb=$(ls -l "$DB" 2>/dev/null | awk '{print $5}')
@@ -1312,9 +1341,9 @@ export_live() {
 		# the oldest sample (when the history starts, for the page's "history since"), in the same sqlite3 run as
 		# the day of samples: an index lookup, no extra run. Cast: the only value that goes into the JSON as text,
 		# so a planted database whose ts isn't a number can't add keys to live.htm (ts is a plain INTEGER column).
-		json_out '"first":null,"samples":{}' "SELECT '\"first\":' || coalesce((SELECT CAST(min(ts) AS INTEGER) FROM samples WHERE $BAND_OK), 'null') || ',\"samples\":' || coalesce((SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json_array(ts,obss,nocat,tx,inbss,idle,glitch,noise,ctl,width,center,nopkt,doze,txop,goodtx,badtx,badplcp,knoise)) AS a FROM (SELECT * FROM samples WHERE ts>=$since AND $BAND_OK ORDER BY band, ts) GROUP BY band)), '{}');"
+		json_out '"first":null,"samples":{}' "SELECT '\"first\":' || coalesce((SELECT CAST(min(ts) AS INTEGER) FROM samples WHERE $ROW_OK), 'null') || ',\"samples\":' || coalesce((SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json_array(ts,obss,nocat,tx,inbss,idle,glitch,noise,ctl,width,center,nopkt,doze,txop,goodtx,badtx,badplcp,knoise)) AS a FROM (SELECT * FROM samples WHERE ts>=$since AND $ROW_OK ORDER BY band, ts) GROUP BY band)), '{}');"
 		printf ',"events":'
-		json_out '[]' "SELECT json_group_array(json_array(ts,band,tag,old,new,detail)) FROM (SELECT * FROM events WHERE ts>=$evsince AND (band = 'all' OR $BAND_OK) ORDER BY ts DESC LIMIT 500);"
+		json_out '[]' "SELECT json_group_array(json_array(ts,band,tag,old,new,detail)) FROM (SELECT * FROM events WHERE ts>=$evsince AND $EV_OK ORDER BY ts DESC LIMIT 500);"
 		printf '}\n'
 	} | write_atomic "$wd/live.htm"
 }
@@ -1330,8 +1359,8 @@ tz_off() {
 # noise, nopkt, tx, inbss, goodtx, badtx]. b is the bucket start, aligned to local time. The offset is in
 # brackets: west of UTC it's negative, and "-$aoff" would be "--18000", which SQL reads as a comment.
 samples_agg() {   # days bucket-seconds -> JSON on stdout ({} if the DB is busy)
-	asince=$(( $(now) - $1 * 86400 )); B=$2; aoff=$(tz_off)
-	json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json_array(b, o, n, u, i, m, g, bp, nz, np, tx, ib, gt, bt)) AS a FROM (SELECT band, ((ts+($aoff))/$B)*$B-($aoff) AS b, round(avg(obss),1) AS o, round(avg(nocat),1) AS n, round(avg(tx+inbss),1) AS u, round(avg(idle),1) AS i, max(obss+nocat) AS m, round(avg(glitch)) AS g, round(avg(badplcp)) AS bp, round(avg(noise),1) AS nz, round(avg(nopkt),1) AS np, round(avg(tx),1) AS tx, round(avg(inbss),1) AS ib, round(avg(goodtx),1) AS gt, round(avg(badtx),1) AS bt FROM samples WHERE ts>=$asince AND $BAND_OK GROUP BY band, b ORDER BY band, b) GROUP BY band);"
+	_an=$(now); asince=$((_an - $1 * 86400)); B=$2; aoff=$(tz_off); rows_ok "$_an"
+	json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json_array(b, o, n, u, i, m, g, bp, nz, np, tx, ib, gt, bt)) AS a FROM (SELECT band, ((ts+($aoff))/$B)*$B-($aoff) AS b, round(avg(obss),1) AS o, round(avg(nocat),1) AS n, round(avg(tx+inbss),1) AS u, round(avg(idle),1) AS i, max(obss+nocat) AS m, round(avg(glitch)) AS g, round(avg(badplcp)) AS bp, round(avg(noise),1) AS nz, round(avg(nopkt),1) AS np, round(avg(tx),1) AS tx, round(avg(inbss),1) AS ib, round(avg(goodtx),1) AS gt, round(avg(badtx),1) AS bt FROM samples WHERE ts>=$asince AND $ROW_OK GROUP BY band, b ORDER BY band, b) GROUP BY band);"
 }
 
 export_week() {   # 7 days in 15-minute buckets
@@ -1342,31 +1371,31 @@ export_week() {   # 7 days in 15-minute buckets
 # 30 days: airtime in 1-hour buckets, and channel scans in 6-hour buckets
 # ([b, ch, avg score, max networks, strongest, avg own, scans]) for the 30-day heatmap and channel load.
 export_month() {
-	wd=$(web_dir); mkdir -p "$wd"; t=$(now); since=$((t - 30 * 86400)); off=$(tz_off)
+	wd=$(web_dir); mkdir -p "$wd"; t=$(now); since=$((t - 30 * 86400)); off=$(tz_off); rows_ok "$t"
 	{
 		printf '{"generated":%s,"bucket":3600,"agg":' "$t"
 		samples_agg 30 3600
 		printf ',"scan_bucket":21600,"scans":'
-		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json(CASE WHEN mn = 0 THEN json_array(b, ch, sc, ap, be, ow, n) ELSE json_array(b, ch, sc, ap, be, ow, n, mo, mc, mp, mz, mg, mn) END)) AS a FROM (SELECT s.band, ((s.ts+($off))/21600)*21600-($off) AS b, s.ch, round(avg(s.score),1) AS sc, max(s.aps) AS ap, max(s.best) AS be, round(avg(s.own),1) AS ow, count(*) AS n, round(avg(m.obss),1) AS mo, round(avg(m.nocat),1) AS mc, round(avg(m.nopkt),1) AS mp, round(avg(m.noise)) AS mz, round(avg(m.glitch)) AS mg, count(m.obss) AS mn FROM scans s LEFT JOIN chanim m ON m.band=s.band AND m.ts=s.ts AND m.ch=s.ch WHERE s.ts>=$since AND $BAND_OK_S GROUP BY s.band, b, s.ch ORDER BY s.band, b, s.ch) GROUP BY band);"
+		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json(CASE WHEN mn = 0 THEN json_array(b, ch, sc, ap, be, ow, n) ELSE json_array(b, ch, sc, ap, be, ow, n, mo, mc, mp, mz, mg, mn) END)) AS a FROM (SELECT s.band, ((s.ts+($off))/21600)*21600-($off) AS b, s.ch, round(avg(s.score),1) AS sc, max(s.aps) AS ap, max(s.best) AS be, round(avg(s.own),1) AS ow, count(*) AS n, round(avg(m.obss),1) AS mo, round(avg(m.nocat),1) AS mc, round(avg(m.nopkt),1) AS mp, round(avg(m.noise)) AS mz, round(avg(m.glitch)) AS mg, count(m.obss) AS mn FROM scans s LEFT JOIN chanim m ON m.band=s.band AND m.ts=s.ts AND m.ch=s.ch WHERE s.ts>=$since AND $ROW_OK_S GROUP BY s.band, b, s.ch ORDER BY s.band, b, s.ch) GROUP BY band);"
 		printf '}\n'
 	} | write_atomic "$wd/month.htm"
 }
 
 export_scans() {
 	wd=$(web_dir); mkdir -p "$wd"
-	t=$(now); since=$((t - 7 * 86400))
+	t=$(now); since=$((t - 7 * 86400)); rows_ok "$t"
 	{
 		printf '{"generated":%s,"scan_interval":%s,"last_scan":' "$t" "$SCAN_INTERVAL"
-		json_out '{}' "SELECT json_group_object(band, mt) FROM (SELECT band, max(ts) AS mt FROM scans WHERE $BAND_OK GROUP BY band);"
+		json_out '{}' "SELECT json_group_object(band, mt) FROM (SELECT band, max(ts) AS mt FROM scans WHERE $ROW_OK GROUP BY band);"
 		printf ',"scans":'
 		# [ts, ch, estimate, networks, strongest, own] and, where the radio measured the channel,
 		# [..., 1, others, non-Wi-Fi, unclassified, noise, glitches]
-		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json(CASE WHEN obss IS NULL THEN json_array(ts,ch,score,aps,best,own) ELSE json_array(ts,ch,score,aps,best,own,1,obss,nocat,nopkt,noise,glitch) END)) AS a FROM (SELECT s.ts, s.band, s.ch, s.score, s.aps, s.best, s.own, m.obss, m.nocat, m.nopkt, m.noise, m.glitch FROM scans s LEFT JOIN chanim m ON m.band=s.band AND m.ts=s.ts AND m.ch=s.ch WHERE s.ts>=$since AND $BAND_OK_S ORDER BY s.band, s.ts, s.ch) GROUP BY band);"
+		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT band, json_group_array(json(CASE WHEN obss IS NULL THEN json_array(ts,ch,score,aps,best,own) ELSE json_array(ts,ch,score,aps,best,own,1,obss,nocat,nopkt,noise,glitch) END)) AS a FROM (SELECT s.ts, s.band, s.ch, s.score, s.aps, s.best, s.own, m.obss, m.nocat, m.nopkt, m.noise, m.glitch FROM scans s LEFT JOIN chanim m ON m.band=s.band AND m.ts=s.ts AND m.ch=s.ch WHERE s.ts>=$since AND $ROW_OK_S ORDER BY s.band, s.ts, s.ch) GROUP BY band);"
 		printf ',"aps":'
 		# The networks of the latest scan, and, for channels it didn't cover (a scan that took one channel at
 		# a time, or stopped early), those of the newest scan in the last 6 hours that did. Each with its time.
 		t6=$((t - 6 * 3600))
-		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT x.band, json_group_array(json_object('ssid',x.ssid,'bssid',x.bssid,'rssi',x.rssi,'ctl',x.ctl,'center',x.center,'width',x.width,'util',x.util,'own',x.own,'phy',x.phy,'sec',x.sec,'snr',x.snr,'ts',x.ts)) AS a FROM (SELECT * FROM (SELECT u.*, row_number() OVER (PARTITION BY u.band, u.bssid ORDER BY u.ts DESC) AS rn FROM (SELECT p.* FROM aps p JOIN (SELECT band, ch, max(ts) AS ct FROM scans WHERE ts>=$t6 GROUP BY band, ch) c ON p.band=c.band AND p.ctl=c.ch AND p.ts=c.ct UNION SELECT p.* FROM aps p JOIN (SELECT band, max(ts) AS mt FROM aps GROUP BY band) l ON p.band=l.band AND p.ts=l.mt) u) WHERE rn=1 AND $BAND_OK ORDER BY band, rssi DESC) x GROUP BY x.band);"
+		json_out '{}' "SELECT json_group_object(band, json(a)) FROM (SELECT x.band, json_group_array(json_object('ssid',x.ssid,'bssid',x.bssid,'rssi',x.rssi,'ctl',x.ctl,'center',x.center,'width',x.width,'util',x.util,'own',x.own,'phy',x.phy,'sec',x.sec,'snr',x.snr,'ts',x.ts)) AS a FROM (SELECT * FROM (SELECT u.*, row_number() OVER (PARTITION BY u.band, u.bssid ORDER BY u.ts DESC) AS rn FROM (SELECT p.* FROM aps p JOIN (SELECT band, ch, max(ts) AS ct FROM scans WHERE ts>=$t6 AND $ROW_OK GROUP BY band, ch) c ON p.band=c.band AND p.ctl=c.ch AND p.ts=c.ct UNION SELECT p.* FROM aps p JOIN (SELECT band, max(ts) AS mt FROM aps WHERE $ROW_OK GROUP BY band) l ON p.band=l.band AND p.ts=l.mt) u) WHERE rn=1 AND $ROW_OK ORDER BY band, rssi DESC) x GROUP BY x.band);"
 		printf '}\n'
 	} | write_atomic "$wd/scans.htm"
 }
@@ -1466,6 +1495,39 @@ collect() {
 	return 0
 }
 
+# Rows a failing drive damaged: a radio WiFi Insight never writes (see BAND_OK), or a time over a day ahead
+# of $1. "<radio>|<ahead>". Counted in the tables themselves (NOT INDEXED): a bit flipped in a table's page
+# leaves its indexes as they were, so a count through an index would miss the row.
+damaged_rows() {
+	_dq=""; _ds=$(($1 + 86400))
+	for _dt in samples scans chanim aps events; do
+		_db="NOT ($BAND_OK)"; [ $_dt = events ] && _db="NOT (band = 'all' OR $BAND_OK)"
+		_dq="$_dq${_dq:+ UNION ALL }SELECT coalesce(sum($_db), 0) AS b, coalesce(sum(NOT ($_db) AND ts>$_ds), 0) AS a FROM $_dt NOT INDEXED"
+	done
+	sql "SELECT sum(b), sum(a) FROM ($_dq);"
+}
+# prune's part: remove them, and say so, as it may well happen again. The indexes are rebuilt first: with an
+# index that doesn't match its table, sqlite3 3.42.0 refuses to delete the row ("malformed"), and 3.25.3
+# deletes it but leaves the index broken, which emptied the 7 and 30-day charts.
+drop_damaged() {
+	_dc=$(damaged_rows "$1"); _dr=${_dc%|*}; _da=${_dc#*|}
+	case "$_dr$_da" in ''|*[!0-9]*) return 0 ;; esac   # the database is busy, or can't be read
+	# A failing drive puts a few rows ahead. Many means the clock is wrong (behind now, or ahead when they
+	# were written), and they may be the whole history: never deleted.
+	_dw="ts>$(($1 + 86400))"
+	if [ "$_da" -gt 50 ]; then
+		log "prune: $_da rows are dated more than a day ahead, too many for a failing drive. The router's clock looks wrong ($(date '+%Y-%m-%d %H:%M')), or was when they were written. They're kept, and left out of the page until their time comes"
+		_dw=0; _da=0
+	fi
+	[ $((_dr + _da)) -gt 0 ] || return 0
+	if ! sql "REINDEX;"; then mark_damaged "its indexes can't be rebuilt"; return 0; fi
+	_dq=""
+	for _dt in samples scans chanim aps; do _dq="$_dq DELETE FROM $_dt WHERE NOT ($BAND_OK) OR $_dw;"; done
+	bad=$(sql "$_dq DELETE FROM events WHERE NOT (band = 'all' OR $BAND_OK) OR $_dw; SELECT total_changes();")
+	[ "${bad:-0}" -gt 0 ] 2>/dev/null && log "prune: removed $bad damaged row$( [ "$bad" = 1 ] || printf s) (a radio or a time that can't be right). If this keeps happening, the USB drive may be failing: check it, or try another"
+	return 0
+}
+
 prune() {
 	ready || exit 0
 	lowprio
@@ -1480,19 +1542,15 @@ prune() {
 	done
 	lock_note collect prune
 	t=$(now); cut=$((t - RETAIN_DAYS * 86400)); evcut=$((t - 365 * 86400))
+	drop_damaged "$t"   # first: it also makes the indexes agree with the tables again, which the next line needs
 	sql "DELETE FROM samples WHERE ts<$cut; DELETE FROM scans WHERE ts<$cut; DELETE FROM chanim WHERE ts<$cut; DELETE FROM aps WHERE ts<$cut; DELETE FROM events WHERE ts<$evcut; PRAGMA optimize;"
-	# Rows a failing drive damaged (see BAND_OK): a radio WiFi Insight never writes, or a time over a day ahead.
-	# The exports already leave them out; this removes them, and says so, as it may well happen again.
-	soon=$((t + 86400))
-	bad=$(sql "DELETE FROM samples WHERE NOT ($BAND_OK) OR ts>$soon; DELETE FROM scans WHERE NOT ($BAND_OK) OR ts>$soon; DELETE FROM chanim WHERE NOT ($BAND_OK) OR ts>$soon; DELETE FROM aps WHERE NOT ($BAND_OK) OR ts>$soon; DELETE FROM events WHERE NOT (band = 'all' OR $BAND_OK) OR ts>$soon; SELECT total_changes();")
-	[ "${bad:-0}" -gt 0 ] 2>/dev/null && log "prune: removed $bad damaged row$( [ "$bad" = 1 ] || printf s) (a radio or a time that can't be right). If this keeps happening, the USB drive may be failing: check it, or try another"
 	# Once a week, compact the file, but only when a quarter or more of it is free pages: it rewrites the
 	# whole file, which is the riskiest write if the power goes. Its temporary copy goes on the same drive,
 	# not in /tmp (the router's RAM).
 	if [ "$(date +%w)" = "0" ]; then
 		fl=$(sql "PRAGMA freelist_count;"); pc=$(sql "PRAGMA page_count;")
 		if [ "${fl:-0}" -gt 0 ] 2>/dev/null && [ $((fl * 4)) -ge "${pc:-0}" ]; then
-			sql_guard; SQLITE_TMPDIR="$DATA_DIR" "$SQLITE" -batch -bail -cmd ".timeout 8000" "$DB" "$SQL_GUARD VACUUM;" && log "database compacted ($fl of $pc pages were free)"
+			sql_guard; side_files && SQLITE_TMPDIR="$DATA_DIR" "$SQLITE" -batch -bail -cmd ".timeout 8000" "$DB" "$SQL_GUARD VACUUM;" && log "database compacted ($fl of $pc pages were free)"
 		fi
 	fi
 	export_all
@@ -2190,18 +2248,21 @@ status() {
 	say "amtm updates: $AMTM_UPDATE"
 	say "Cron:";  cru l 2>/dev/null | grep "$NAME" | sed 's/^/  /'
 	if [ -f "$DB" ]; then
-		t=$(now)
-		sql "SELECT '  ' || band || ': ' || count(*) || ' samples, last ' || ($t - max(ts)) || 's ago' FROM samples WHERE $BAND_OK AND ts<=$((t + 86400)) GROUP BY band;"
-		dmg=$(sql "SELECT (SELECT count(*) FROM samples WHERE NOT ($BAND_OK) OR ts>$((t + 86400))) + (SELECT count(*) FROM scans WHERE NOT ($BAND_OK) OR ts>$((t + 86400))) + (SELECT count(*) FROM aps WHERE NOT ($BAND_OK) OR ts>$((t + 86400))) + (SELECT count(*) FROM chanim WHERE NOT ($BAND_OK) OR ts>$((t + 86400))) + (SELECT count(*) FROM events WHERE NOT (band = 'all' OR $BAND_OK) OR ts>$((t + 86400)));")
+		t=$(now); rows_ok "$t"
+		sql "SELECT '  ' || band || ': ' || count(*) || ' samples, last ' || ($t - max(ts)) || 's ago' FROM samples WHERE $ROW_OK GROUP BY band;"
+		dmg=$(damaged_rows "$t"); ahead=${dmg#*|}; dmg=${dmg%|*}
+		if [ "${ahead:-0}" -gt 50 ] 2>/dev/null; then
+			say "  Rows dated ahead: $ahead, over a day after the router's time ($(date '+%Y-%m-%d %H:%M')). Is its clock right? They're kept, and left out of the page until their time comes."
+		else dmg=$((${dmg:-0} + ${ahead:-0})); fi
 		[ "${dmg:-0}" -gt 0 ] 2>/dev/null && say "  Damaged rows: $dmg (a radio or a time that can't be right), left out of the page; the nightly prune removes them. If they keep coming back, the USB drive may be failing: check it, or try another."
 		# no new samples for 10 min while collecting: something stops it (the syslog says what, when it knows)
 		if [ "$COLLECTION" != off ]; then
-			ls_=$(sql "SELECT max(ts) FROM samples WHERE $BAND_OK AND ts<=$((t + 86400));")
+			ls_=$(sql "SELECT max(ts) FROM samples WHERE $ROW_OK;")
 			[ -n "$ls_" ] && [ $((t - ls_)) -gt 600 ] && say "  Sampling looks stuck: no new samples for $(( (t - ls_) / 60 )) min. The system log may say why (lines from $NAME)."
 		fi
-		sql "SELECT '  last scan: ' || ($t - max(ts)) || 's ago' FROM scans WHERE $BAND_OK AND ts<=$((t + 86400));"
+		sql "SELECT '  last scan: ' || ($t - max(ts)) || 's ago' FROM scans WHERE $ROW_OK;"
 		say "Recent events:"
-		sql "SELECT '  ' || datetime(ts,'unixepoch','localtime') || '  ' || band || '  ' || tag || '  ' || coalesce(old,'') || ' -> ' || coalesce(new,'') FROM events ORDER BY ts DESC LIMIT 8;"
+		sql "SELECT '  ' || datetime(ts,'unixepoch','localtime') || '  ' || band || '  ' || tag || '  ' || coalesce(old,'') || ' -> ' || coalesce(new,'') FROM events WHERE $EV_OK ORDER BY ts DESC LIMIT 8;"
 	fi
 	if [ -f "$TMPD/foreign" ]; then
 		say "Database:    NOT USED: it holds something WiFi Insight didn't create (see the syslog). Move it away, then run '$SCRIPT startup'."
@@ -2224,6 +2285,7 @@ status() {
 # is read and the copy fails.
 TABLES="samples events scans aps chanim state"
 salvage_read() {   # sql-file -> runs it over $DB after the schema check (temp views first); errors in $sv/err
+	side_files || { echo "side files" > "$sv/err"; return 1; }
 	{ printf '.bail on\n%s\n.bail off\n' "$SQL_GUARD"; cat "$sv/views" "$1"; } > "$1.in"
 	"$SQLITE" -batch -noheader "$DB" < "$1.in" 2> "$sv/err"
 }
@@ -2308,6 +2370,7 @@ repair() {   # [force]: rebuild even when the check finds nothing wrong
 	i=0; until flock -n 6; do i=$((i + 1)); [ $i = 1 ] && lock_unstick collect 6 && break; [ $i -gt 60 ] && die "Sampling is still running. Try again in a minute."; sleep 2; done
 	lock_note collect repair
 	sql_guard
+	side_files || die "A file next to the database, which WiFi Insight didn't create, can't be removed (see the system log), so the database isn't opened."
 	g=$("$SQLITE" -batch -noheader -bail "$DB" "$SQL_GUARD SELECT 'mine';" 2>&1 | head -2)
 	case "$g" in
 		mine) ;;
@@ -2316,7 +2379,7 @@ repair() {   # [force]: rebuild even when the check finds nothing wrong
 	esac
 	say "Checking $DB (a minute or so on a large one)..."
 	# the full check: quick_check doesn't compare indexes with their tables, and that's damage too
-	chk=$("$SQLITE" -batch -bail "$DB" "$SQL_GUARD PRAGMA integrity_check;" 2>&1 | head -3)
+	side_files; chk=$("$SQLITE" -batch -bail "$DB" "$SQL_GUARD PRAGMA integrity_check;" 2>&1 | head -3)
 	if [ "$chk" = ok ] && [ "$1" != force ]; then
 		rm -f "$DATA_DIR/damaged"; say "The database is fine: nothing to repair."; return 0
 	fi
