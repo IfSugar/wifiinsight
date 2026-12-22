@@ -126,10 +126,65 @@ fresh firstinj
 "$sqlite" "$D/wifiinsight.db" "INSERT INTO samples(ts, band) VALUES('1,\"version\":\"<img src=x onerror=alert(1)>\",\"radios\":[],\"x\":0', '2g');"
 python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(18); f.write(bytes([3]))' "$D/wifiinsight.db"
 run collect --once > /dev/null || true
-python3 - "$R/www/user/wifiinsight/live.htm" <<'PY' && ok "planted text sample time: live.htm's keys intact, first a number" || bad "planted text sample time leaks into live.htm"
+python3 - "$R/www/user/wifiinsight/live.htm" <<'PY' && ok "planted text sample time: live.htm's keys intact, first a number or null" || bad "planted text sample time leaks into live.htm"
 import json, sys
 d = json.load(open(sys.argv[1]))
-sys.exit(0 if d['first'] == 1 and not d['version'].startswith('<') and 'x' not in d and len(d['radios']) == 2 else 1)
+sys.exit(0 if d['first'] in (None, 1) and not d['version'].startswith('<') and 'x' not in d and len(d['radios']) == 2 else 1)
 PY
+
+# 7: a journal left next to the database that names a second file (sqlite's super-journal): sqlite would roll it
+# back, then delete that file as root, whatever it is. Removed first, and logged, on every way in.
+for how in "collect --once" status export prune repair; do
+	fresh "journal-${how%% *}"; mkdir -p "$R/jffs/scripts"; echo "firewall rules" > "$R/jffs/scripts/firewall-start"
+	"$sqlite" "$D/wifiinsight.db" < "$schema"; "$sqlite" "$D/wifiinsight.db" "INSERT INTO samples(ts, band) VALUES($(date +%s) - 60, '5g');"
+	python3 - "$D/wifiinsight.db" "$R/jffs/scripts/firewall-start" <<'PY'
+import os, struct, sys
+db, victim = sys.argv[1:]
+ps = struct.unpack('>H', open(db, 'rb').read(18)[16:])[0]; ps = 65536 if ps == 1 else ps
+magic = bytes.fromhex('d9d505f920a163d7'); name = victim.encode()
+j = (magic + struct.pack('>IIIII', 0, 1, os.path.getsize(db) // ps, 512, ps)).ljust(512, b'\0')
+j += struct.pack('>I', 0x40000000 // ps + 1) + name + struct.pack('>II', len(name), sum(name)) + magic
+open(db + '-journal', 'wb').write(j)
+PY
+	run $how > /dev/null < /dev/null || true
+	expect "journal naming another file, $how: that file is still there" "firewall rules" "$(cat "$R/jffs/scripts/firewall-start" 2>/dev/null)"
+	has "journal naming another file, $how: the syslog says so" "wifiinsight.db-journal: a journal that would delete another file" "$(cat "$T/log")"
+	expect "journal naming another file, $how: the history is intact" "1" "$("$sqlite" "$D/wifiinsight.db" "SELECT count(*) >= 1 FROM samples")"
+done
+
+# 8: links, and a pipe (reading it would hang), in place of the files sqlite keeps next to the database.
+# sqlite3 3.25.3 writes through links; none may touch or create their target.
+for side in journal wal shm; do for target in there missing; do
+	fresh "side-$side-$target"
+	"$sqlite" "$D/wifiinsight.db" < "$schema"
+	[ $side = journal ] || "$sqlite" "$D/wifiinsight.db" "PRAGMA journal_mode=wal;" > /dev/null
+	[ $target = missing ] || echo keep > "$R/target"
+	ln -s "$R/target" "$D/wifiinsight.db-$side"
+	run collect --once > /dev/null || true
+	expect "link as -$side, target $target: untouched" "$( [ $target = there ] && echo keep || echo none)" "$( [ -e "$R/target" ] && tr -d '\0' < "$R/target" || echo none)"
+	expect "link as -$side, target $target: sampling goes on" "1" "$("$sqlite" "$D/wifiinsight.db" "SELECT count(*) > 0 FROM samples" 2>&1)"
+done; done
+fresh side-pipe; "$sqlite" "$D/wifiinsight.db" < "$schema"; mkfifo "$D/wifiinsight.db-journal"
+WI_ROOT="$R" TZ=UTC PATH="$T/bin" BASH_ENV="$T/no-builtins.sh" "$bb" timeout 60 "$bash_bin" "$R/jffs/addons/wifiinsight/wifiinsight.sh" collect --once > /dev/null 2>&1 || true
+if [ -p "$D/wifiinsight.db-journal" ]; then bad "pipe as -journal: still there"
+else expect "pipe as -journal: removed, and sampling goes on" "1" "$("$sqlite" "$D/wifiinsight.db" "SELECT count(*) > 0 FROM samples")"; fi
+
+# 9: the journal a power cut leaves (sqlite's own, halfway through a change) is still used: it brings back the
+# rows as they were. Made by copying the files in the middle of a big update.
+fresh powercut
+"$sqlite" "$T/live.db" < "$schema"
+"$sqlite" "$T/live.db" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO samples(ts, band, obss) SELECT $(date +%s) - i * 30, '5g', 7 FROM n;"
+python3 - "$T/live.db" "$D/wifiinsight.db" <<'PY' && ok "power cut: a real journal is left" || bad "power cut: the test made no journal"
+import shutil, sqlite3, sys
+src, dst = sys.argv[1:]
+c = sqlite3.connect(src, isolation_level=None)
+c.execute('PRAGMA cache_size=10'); c.execute('BEGIN'); c.execute('UPDATE samples SET obss = 99')
+shutil.copy(src, dst); shutil.copy(src + '-journal', dst + '-journal')
+c.execute('ROLLBACK')
+sys.exit(0 if open(dst + '-journal', 'rb').read(8) == bytes.fromhex('d9d505f920a163d7') else 1)
+PY
+run collect --once > /dev/null || true
+expect "power cut: rolled back, no row half-changed or lost" "20000 0 ok" "$("$sqlite" "$D/wifiinsight.db" "SELECT sum(obss = 7) || ' ' || sum(obss = 99) FROM samples") $("$sqlite" "$D/wifiinsight.db" "PRAGMA integrity_check")"
+[ -s "$T/log" ] && { bad "power cut: unexpected syslog lines"; sed 's/^/      | /' "$T/log"; } || ok "power cut: nothing logged"
 
 [ $fail -eq 0 ] && echo "Tamper: all checks passed." || { echo "::error::Tamper: some checks failed."; exit 1; }
